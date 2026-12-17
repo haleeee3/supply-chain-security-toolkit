@@ -11,6 +11,11 @@ permissions:
   issues: write
   contents: read
 
+# 동시에 두 번 돌면 같은 CVE 이슈가 두 개 생길 수 있어 한 번에 하나만 실행
+concurrency:
+  group: supply-chain-scan
+  cancel-in-progress: false
+
 jobs:
   security-scan:
     runs-on: ubuntu-latest
@@ -116,16 +121,19 @@ jobs:
           }
 
           critical_epss = []
+          seen = set()
           for m in matches:
               cve_id = m['vulnerability']['id']
               severity = m['vulnerability'].get('severity', 'Unknown')
               epss = epss_map.get(cve_id, 0)
 
-              if severity in ['Critical', 'High'] and epss > 0.1:
+              if severity in ['Critical', 'High'] and epss > 0.1 and cve_id not in seen:
+                  seen.add(cve_id)
                   critical_epss.append({
                       'cve': cve_id,
                       'severity': severity,
-                      'epss': f"{epss*100:.2f}%"
+                      'epss': f"{epss*100:.2f}%",
+                      'epss_score': epss
                   })
 
           print(f"\n🚨 즉시 조치 필요 (Critical/High + EPSS > 10%):")
@@ -153,136 +161,12 @@ jobs:
             epss-results.json
             security-report.json
 
-      - name: GitHub Issues 자동 생성
+      - name: CVE 이슈 동기화 및 Slack 알림 (변경분만)
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          python3 << 'EOF'
-          import json
-          import urllib.request
-          import os
-
-          token = os.environ['GH_TOKEN']
-          repo = os.environ['GITHUB_REPOSITORY']
-
-          try:
-              with open('epss-results.json') as f:
-                  urgent_cves = json.load(f)
-          except:
-              print("EPSS 결과 없음")
-              exit(0)
-
-          if not urgent_cves:
-              print("즉시 조치 필요한 CVE 없음 ✅")
-              exit(0)
-
-          for cve in urgent_cves:
-              title = f"[CVE] {cve['cve']} - {cve['severity']} (EPSS: {cve['epss']})"
-              body = f"""## 🚨 즉시 조치 필요
-
-          **CVE ID:** {cve['cve']}
-          **심각도:** {cve['severity']}
-          **EPSS:** {cve['epss']}
-          **VEX 상태:** affected
-
-          ## 조치 방법
-          영향받는 패키지를 최신 버전으로 업그레이드하세요.
-
-          ## 참고
-          - [NVD 상세](https://nvd.nist.gov/vuln/detail/{cve['cve']})
-          - [EPSS 점수](https://api.first.org/data/v1/epss?cve={cve['cve']})
-          """
-
-              data = json.dumps({
-                  'title': title,
-                  'body': body
-              }).encode()
-
-              req = urllib.request.Request(
-                  f'https://api.github.com/repos/{repo}/issues',
-                  data=data,
-                  headers={
-                      'Authorization': f'token {token}',
-                      'Content-Type': 'application/json',
-                      'Accept': 'application/vnd.github.v3+json'
-                  }
-              )
-
-              try:
-                  with urllib.request.urlopen(req) as res:
-                      result = json.load(res)
-                      print(f"✅ Issue 생성됨: {result['html_url']}")
-              except Exception as e:
-                  import traceback
-                  print(f"⚠️ Issue 생성 실패: {e}")
-                  traceback.print_exc()
-          EOF
-
-      - name: Slack 알림
-        if: env.SLACK_WEBHOOK != ''
-        env:
           SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+          REMIND_DAYS: '7'      # 미해결 CVE 재알림 주기(일). 0이면 끔
+          EPSS_DELTA: '0.10'    # EPSS가 이만큼(10%p) 이상 바뀌면 알림
         run: |
-          python3 << 'EOF'
-          import json
-          import urllib.request
-          import os
-
-          webhook_url = os.environ['SLACK_WEBHOOK']
-
-          try:
-              with open('epss-results.json') as f:
-                  urgent_cves = json.load(f)
-          except:
-              print("EPSS 결과 없음")
-              exit(0)
-
-          if not urgent_cves:
-              print("즉시 조치 필요한 CVE 없음 ✅")
-              exit(0)
-
-          cve_list = "\n".join([
-              f"• {c['cve']} | {c['severity']} | EPSS: {c['epss']}"
-              for c in urgent_cves
-          ])
-
-          message = {
-              "blocks": [
-                  {
-                      "type": "header",
-                      "text": {
-                          "type": "plain_text",
-                          "text": "🚨 즉시 조치 필요한 CVE 발견!"
-                      }
-                  },
-                  {
-                      "type": "section",
-                      "text": {
-                          "type": "mrkdwn",
-                          "text": f"*발견된 CVE:*\n{cve_list}"
-                      }
-                  },
-                  {
-                      "type": "section",
-                      "text": {
-                          "type": "mrkdwn",
-                          "text": f"*저장소:* `{os.environ.get('GITHUB_REPOSITORY', '')}`\n*상세 보기:* <https://github.com/{os.environ.get('GITHUB_REPOSITORY', '')}/issues|GitHub Issues>"
-                      }
-                  }
-              ]
-          }
-
-          data = json.dumps(message).encode()
-          req = urllib.request.Request(
-              webhook_url,
-              data=data,
-              headers={'Content-Type': 'application/json'}
-          )
-
-          try:
-              with urllib.request.urlopen(req) as res:
-                  print(f"✅ Slack 알림 전송 완료!")
-          except Exception as e:
-              print(f"⚠️ Slack 알림 실패: {e}")
-          EOF
+          python3 scripts/cve_alert.py epss-results.json
